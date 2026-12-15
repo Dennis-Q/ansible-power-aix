@@ -270,23 +270,28 @@ class TestBlockingEfix(unittest.TestCase):
         self.assertNotIn('removed_efixes', flrtvc.results['meta'])
         self.assertFalse(flrtvc.results['changed'])
 
-    def test_get_installp_filesets(self):
+    def test_list_installp_levels_simple(self):
         out = "#Package:Fileset:Level\nbos.net:bos.net.tcp.client:7.3.1.2:x\n"
         self.module.run_command.return_value = (0, out, '')
-        self.assertEqual(flrtvc.get_installp_filesets('/d'), {'bos.net.tcp.client': '7.3.1.2'})
+        self.assertEqual(flrtvc.list_installp_levels('/d'), {'bos.net.tcp.client': ['7.3.1.2']})
+
+    def _blockers(self, levels):
+        with mock.patch.object(flrtvc, 'list_installp_levels', return_value=levels):
+            return flrtvc.find_installp_blockers(['/d'], self.efixes, self.lpps)
 
     def test_installp_blocker_newer_level(self):
-        with mock.patch.object(flrtvc, 'get_installp_filesets', return_value={'bos.net.tcp.client': '7.3.1.2'}):
-            self.assertEqual(flrtvc.find_installp_blockers(['/d'], self.efixes, self.lpps), {'IJ1'})
+        self.assertEqual(self._blockers({'bos.net.tcp.client': ['7.3.1.2']}), {'IJ1'})
 
     def test_installp_no_blocker_same_level(self):
         # update already applied: efix on that fileset does not block anything
-        with mock.patch.object(flrtvc, 'get_installp_filesets', return_value={'bos.net.tcp.client': '7.3.1.0'}):
-            self.assertEqual(flrtvc.find_installp_blockers(['/d'], self.efixes, self.lpps), set())
+        self.assertEqual(self._blockers({'bos.net.tcp.client': ['7.3.1.0']}), set())
 
     def test_installp_no_blocker_fileset_not_installed(self):
-        with mock.patch.object(flrtvc, 'get_installp_filesets', return_value={'x.y': '9.9.9.9'}):
-            self.assertEqual(flrtvc.find_installp_blockers(['/d'], self.efixes, self.lpps), set())
+        self.assertEqual(self._blockers({'x.y': ['9.9.9.9']}), set())
+
+    def test_installp_no_blocker_other_release_line(self):
+        # installed at the level of its own release line (7.x): the 73.x level is for another AIX release
+        self.assertEqual(self._blockers({'bos.net.tcp.client': ['73.3.1.2', '7.3.1.0']}), set())
 
     def test_check_epkgs_collects_only_locking_efix(self):
         self.module.run_command.return_value = (0, epkg_info('IJ9', '/usr/sbin/tcpdump'), '')
@@ -660,8 +665,6 @@ class TestRunInstallp(unittest.TestCase):
     def test_list_installp_levels(self):
         self.assertEqual(flrtvc.list_installp_levels(self.DIR),
                          {'ntp.rte': ['73.4.2.8173', '7.4.2.8173'], 'tmux.rte': ['3.5.1.1']})
-        self.assertEqual(flrtvc.get_installp_filesets(self.DIR),
-                         {'ntp.rte': '73.4.2.8173', 'tmux.rte': '3.5.1.1'})
 
     def test_aix73_without_tmux(self):
         flrtvc.run_installp(self.DIR, _lpps(ntp_rte='7.4.2.8172'))
@@ -692,3 +695,16 @@ class TestRunInstallp(unittest.TestCase):
         self.assertEqual(self._installs(), [])
         self.assertEqual(len(flrtvc.results['meta']['messages']), 2)
         self.assertFalse(flrtvc.results['changed'])
+
+    def test_aix72_up_to_date(self):
+        # AIX 7.2 already at 7.4.2.8173: the failing preview of the 73.x level is no error
+        self.failing = {'73.4.2.8173'}
+        flrtvc.run_installp(self.DIR, _lpps(ntp_rte='7.4.2.8173'))
+        self.assertEqual(self._installs(), [])
+        self.assertEqual(flrtvc.results['meta']['messages'], [])
+
+    def test_aix73_own_level_fails(self):
+        # AIX 7.3 below 73.4.2.8173: its failure is reported, although 7.4.2.8173 is a lower number
+        self.failing = {'73.4.2.8173'}
+        flrtvc.run_installp(self.DIR, _lpps(ntp_rte='73.4.2.8000'))
+        self.assertEqual(len(flrtvc.results['meta']['messages']), 1)

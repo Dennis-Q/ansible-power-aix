@@ -1540,15 +1540,23 @@ def list_installp_levels(installp_dir):
     return filesets
 
 
-def get_installp_filesets(installp_dir):
+def installp_update_levels(levels, installed):
     """
-    List the filesets and their highest level provided by an installp directory
+    Select the levels of a fileset that can update the installed level
+    The release line is the first number of a level (7.4.2.8173 for AIX 7.2, 73.4.2.8173
+    for AIX 7.3). When the installed level is at or above the level of its own release
+    line, the higher levels of the other line are not meant for this system.
     args:
-        installp_dir (str): The directory containing installp filesets
+        levels    (list): The provided levels, highest first
+        installed (dict): The installed level (an entry of parse_lpps_info)
     return:
-        The dictionary {fileset: level} (empty on error)
+        (newer, current): the levels higher than the installed one, highest first, and
+        True when the installed level is at or above the level of its own release line
     """
-    return {fileset: levels[0] for fileset, levels in list_installp_levels(installp_dir).items()}
+    newer = [level for level in levels if level_to_int(level) > installed['int']]
+    same_line = [level for level in levels if level_to_int(level)[:1] == installed['int'][:1]]
+    current = bool(same_line) and level_to_int(same_line[0]) <= installed['int']
+    return newer, current
 
 
 def installp_preview(installp_dir, fileset, level):
@@ -1590,7 +1598,7 @@ def run_installp(installp_dir, lpps):
         if fileset not in lpps:
             module.debug(f'{fileset} from {installp_dir} is not installed, skipped')
             continue
-        newer = [level for level in levels if level_to_int(level) > lpps[fileset]['int']]
+        newer, current = installp_update_levels(levels, lpps[fileset])
         if not newer:
             module.debug(f'{fileset} is already at level {lpps[fileset]["str"]} or higher')
             continue
@@ -1605,6 +1613,10 @@ def run_installp(installp_dir, lpps):
                 break
             errors.append(f'{level}: {msg}')
         else:
+            if current:
+                # e.g. AIX 7.2 with ntp.rte 7.4.2.8173: the 73.x level is for AIX 7.3
+                module.debug(f'{fileset} is already at level {lpps[fileset]["str"]}: ' + '; '.join(errors))
+                continue
             msg = f'installp failed for {fileset} from {installp_dir}: ' + '; '.join(errors)
             module.log(msg)
             results['meta']['messages'].append(msg)
@@ -1617,7 +1629,7 @@ def run_installp(installp_dir, lpps):
     cmd = ['/usr/sbin/installp', '-acgXY', '-d', installp_dir] + selected
     rc, stdout, stderr = module.run_command(cmd)
     if rc != 0:
-        msg = f'installp failed for {installp_dir}: {stderr}'
+        msg = f'installp failed for {installp_dir}: {stderr.strip() or stdout.strip()}'
         module.log(msg)
         results['meta']['messages'].append(msg)
     elif 'Already Installed' in stdout and '0 Total to be installed' in stdout:
@@ -1631,7 +1643,8 @@ def find_installp_blockers(installp_dirs, efixes, lpps):
     """
     Find the installed efixes locking a fileset that installp updates have to upgrade.
     Only filesets installed on the system at a lower level than the one provided
-    are considered, an efix on a fileset that is not upgraded is not blocking.
+    are considered, an efix on a fileset that is not upgraded is not blocking
+    (see installp_update_levels for filesets with several release lines).
     args:
         installp_dirs (list): The installp directories
         efixes        (dict): The current efixes info (see parse_emgr)
@@ -1642,9 +1655,11 @@ def find_installp_blockers(installp_dirs, efixes, lpps):
     blockers = set()
     for installp_dir in installp_dirs:
         filesets = set()
-        for fileset, level in get_installp_filesets(installp_dir).items():
-            if fileset in lpps and level_to_int(level) > lpps[fileset]['int']:
-                filesets.add(fileset)
+        for fileset, levels in list_installp_levels(installp_dir).items():
+            if fileset in lpps:
+                newer, current = installp_update_levels(levels, lpps[fileset])
+                if newer and not current:
+                    filesets.add(fileset)
         if not filesets:
             continue
         for label, info in efixes.items():
